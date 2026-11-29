@@ -233,11 +233,11 @@ class SqliteSettingsRepository implements SettingsRepository {
         final int quality => quality,
         _ => AppSettings.networkLiveQuality,
       },
-      preferredVideoCodec:
-          VideoCodecPreference.values
-              .where((item) => item.name == decoded['preferredVideoCodec'])
-              .firstOrNull ??
-          VideoCodecPreference.h264,
+      preferredVideoCodec: switch (VideoCodecPreference.values
+          .where((item) => item.name == decoded['preferredVideoCodec'])
+          .firstOrNull) {
+        final value => value ?? VideoCodecPreference.h264,
+      },
       liveStreamPreference: LiveStreamPreference.fromJson(
         decoded['liveStreamPreference'],
       ),

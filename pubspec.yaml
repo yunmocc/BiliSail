@@ -39,8 +39,17 @@ dependencies:
   audio_service_mpris: 1.0.0-beta.3
   bili_api:
     path: packages/bili_api
+  # Direct plugin dependency is required by Flutter's plugin registration.
+  fvp:
+    git:
+      url: https://github.com/wang-bin/fvp.git
+      ref: e81637411c58a9ae28de246ee73ad06e3418f10e
   bili_player:
     path: packages/bili_player
+  bili_player_fvp:
+    path: packages/bili_player_fvp
+  # Screen stays awake only while media is actually playing; pausing releases it.
+  wakelock_plus: 1.8.1
   bili_danmaku:
     path: packages/bili_danmaku
   bili_mux:
@@ -48,20 +57,9 @@ dependencies:
   webview_all: 1.5.0
   image_picker: 1.2.4
 
-# Resolve the player and texture plugin from the same Native Assets revision.
 dependency_overrides:
   # Retain the existing wakelock API and package_info_plus compatibility.
   wakelock_plus: 1.8.1
-  media_kit:
-    git:
-      url: https://github.com/CKopoer/media-kit.git
-      path: media_kit
-      ref: 6228584f2dbfca538a09a165fddb4a78ad538def
-  media_kit_video:
-    git:
-      url: https://github.com/CKopoer/media-kit.git
-      path: media_kit_video
-      ref: 6228584f2dbfca538a09a165fddb4a78ad538def
 
 dev_dependencies:
   flutter_driver:
@@ -79,6 +77,11 @@ flutter:
     enable-swift-package-manager: false
   uses-material-design: true
   assets:
+    - native/fvp/assets.lock.json
+    - native/fvp/NOTICE.md
+    - native/fvp/LICENSE-fvp.txt
+    - native/fvp/LICENSE-libass.txt
+    - native/fvp/mdk.podspec
     - packages/bili_mux/LICENSE-FFmpeg.txt
     - assets/icons/
     - assets/branding/app_icon.png

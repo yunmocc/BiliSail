@@ -1,5 +1,4 @@
 platform :ios, '15.0'
-require_relative '../tool/media-kit-apple-pods'
 ENV['COCOAPODS_DISABLE_STATS'] = 'true'
 
 project 'Runner', {
@@ -23,9 +22,10 @@ flutter_ios_podfile_setup
 
 target 'Runner' do
   use_frameworks!
+  pod 'mdk', :podspec => '../native/fvp/mdk.podspec'
   flutter_install_all_ios_pods __dir__
-  unless system('python3', File.expand_path('../tool/prepare-media-kit-apple.py', __dir__), 'ios')
-    raise 'Could not stage media-kit CocoaPods headers'
+  unless system('python3', File.expand_path('../tool/prepare-fvp-apple.py', __dir__), 'ios')
+    raise 'Could not prepare the pinned fvp Apple texture renderer'
   end
   unless system('python3', File.expand_path('../tool/prepare_ios_audio_service.py', __dir__))
     raise 'Could not stage iOS Now Playing lifecycle patch'
@@ -38,6 +38,5 @@ end
 post_install do |installer|
   installer.pods_project.targets.each do |target|
     flutter_additional_ios_build_settings(target)
-    bilisail_verify_media_kit_headers(target)
   end
 end

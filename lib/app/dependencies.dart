@@ -12,6 +12,7 @@ import 'dart:io';
 
 import 'package:bili_api/bili_api.dart';
 import 'package:bili_player/bili_player.dart';
+import 'package:bili_player_fvp/bili_player_fvp.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as path;
@@ -260,7 +261,6 @@ class AppDependencies {
     WindowService? windowOverride,
     CoreDiagnosticLog? coreLog,
   }) async {
-    initializePlayerBackend();
     final window = windowOverride ?? WindowService();
     await window.initialize();
     final database = databaseOverride ?? await AppDatabase.open();
@@ -350,8 +350,8 @@ class AppDependencies {
             const FileAccessService().trustedDownloadDocumentsDirectory,
       ),
     );
-    MediaKitEngine createPlayerEngine() =>
-        MediaKitEngine(onDiagnostic: playbackLog?.record);
+    PlayerEngine createPlayerEngine() =>
+        FvpEngine(onDiagnostic: playbackLog?.record);
     final featuredStandby = FeaturedPreparedEngine(
       createEngine: createPlayerEngine,
     );
@@ -436,7 +436,7 @@ class AppDependencies {
           contentRepository: repository.content,
           isRoomLive: networkContent.isRoomLive,
           onLiveRecovery: (generation, outcome) {
-            if (playbackSession.engine case final MediaKitEngine active) {
+            if (playbackSession.engine case final FvpEngine active) {
               playbackLog?.recordLiveRecovery(
                 active.diagnosticId,
                 generation,

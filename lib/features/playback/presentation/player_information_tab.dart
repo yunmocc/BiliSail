@@ -111,11 +111,12 @@ class _PlayerInformationTabState extends State<PlayerInformationTab>
         final snapshot = info.snapshot;
         final native = info.native;
         final diagnostics = native?.diagnostics;
+        final recovery = native?.recovery;
         final dimensions = snapshot.videoDimensions;
         final bufferAhead = snapshot.buffered - snapshot.position;
         final summary = info.hasSource ? '约每秒刷新 · 未提供的参数显示为 —' : '当前没有已加载的媒体';
         const notes =
-            '帧率为播放器估算值；缓存速度不是总网速。音画差为音频时钟减视频时钟，正值表示音频领先。丢帧计数随媒体源重建而重置。';
+            '帧率为播放器估算值；缓存速度不是总网速。音画差为音频时钟减视频时钟，正值表示音频领先。丢帧计数随媒体源重建而重置，恢复计数按本次打开累计。';
         final sections = <(String, List<(String, String)>)>[
           (
             '播放状态',
@@ -134,6 +135,13 @@ class _PlayerInformationTabState extends State<PlayerInformationTab>
                 '缓冲 / 跳转',
                 '${_yes(snapshot.isBuffering)} / ${_yes(snapshot.isSeeking)}',
               ),
+              ('读流原地恢复', '${recovery?.readerRecoveries ?? 0} 次'),
+              ('卡顿自动恢复', '${recovery?.stallRecoveries ?? 0} 次'),
+              ('直播原地重连', '${recovery?.liveReloads ?? 0} 次'),
+              ('线路切换', '${recovery?.sourceFailovers ?? 0} 次'),
+              ('首帧超时', '${recovery?.firstFrameTimeouts ?? 0} 次'),
+              ('软解回退', '${recovery?.softwareDecoderFallbacks ?? 0} 次'),
+              ('音画最大偏差', _number(recovery?.maxAvSyncSeconds, ' s')),
             ],
           ),
           (
@@ -182,6 +190,10 @@ class _PlayerInformationTabState extends State<PlayerInformationTab>
               ('色彩范围', native?.colorLevels ?? '—'),
               ('色域原色', native?.colorPrimaries ?? '—'),
               ('传递函数', native?.transferFunction ?? '—'),
+              (
+                'HDR / 动态范围',
+                native?.hdrFormat ?? (info.isHdr ? 'HDR（源标记）' : '—'),
+              ),
               ('视频输出', native?.videoOutput ?? '—'),
               (
                 '视频已解码 / 已输出',
@@ -248,6 +260,19 @@ class _PlayerInformationTabState extends State<PlayerInformationTab>
                 ('音频已解码', _optionalYes(diagnostics?.hasDecodedAudio)),
             ],
           ),
+          if (info.hasSource)
+            (
+              'CDN 与线路',
+              [
+                ('视频 CDN', info.videoCdn ?? '—'),
+                (
+                  '音频 CDN',
+                  info.audioCdn ??
+                      (info.audioOnly || info.isLive ? '内嵌 / 同视频源' : '—'),
+                ),
+                if (info.liveLine case final line?) ('直播线路', line),
+              ],
+            ),
           (
             '缓存与同步',
             [
@@ -318,6 +343,7 @@ class _PlayerInformationTabState extends State<PlayerInformationTab>
                 children: [
                   for (final (title, rows) in sections)
                     _section(context, title, rows),
+                  if (!info.isLive) _cdnSwitcher(context),
                   Text(notes, style: Theme.of(context).textTheme.bodySmall),
                 ],
               ),
@@ -325,6 +351,43 @@ class _PlayerInformationTabState extends State<PlayerInformationTab>
           ],
         );
       },
+    );
+  }
+
+  /// Manual mirror switch for the current VOD source. Live lines already have
+  /// their own picker, and automatic switching would risk mirror flapping.
+  Widget _cdnSwitcher(BuildContext context) {
+    final session = widget.session;
+    final urls = session?.media?.video.urls ?? const <Uri>[];
+    if (session == null || urls.length < 2) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 12, bottom: 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('切换视频 CDN', style: Theme.of(context).textTheme.titleSmall),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (var i = 0; i < urls.length; i++)
+                ChoiceChip(
+                  label: Text(urls[i].host),
+                  selected: i == 0,
+                  onSelected: (_) {
+                    if (i != 0) unawaited(session.changeVideoCdn(i));
+                  },
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            '切换会在当前位置重新打开媒体，可能短暂缓冲。',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ],
+      ),
     );
   }
 

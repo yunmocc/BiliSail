@@ -14,12 +14,16 @@ selectPlaybackSource(
 }) {
   final policy = MediaRequestPolicy(headers: resolved.headers);
   final audio = resolved.audio;
-  final audioBackup = audio?.urls.elementAtOrNull(1);
-  final audioUri =
-      (useVodBackup ? audioBackup : null) ?? audio?.urls.firstOrNull;
+  final audioUris = audio?.urls ?? const <Uri>[];
+  final audioBackup = audioUris.elementAtOrNull(1);
+  final audioUri = (useVodBackup ? audioBackup : null) ?? audioUris.firstOrNull;
   final audioTrack = audio != null && audioUri != null
       ? MediaTrack(
           uri: audioUri,
+          alternates: List.unmodifiable([
+            for (final uri in audioUris)
+              if (uri != audioUri) uri,
+          ]),
           requestPolicy: policy,
           codec: audio.codec,
           bandwidth: audio.bandwidth,
@@ -52,10 +56,15 @@ selectPlaybackSource(
           requestedLiveLine < resolved.video.urls.length
       ? requestedLiveLine
       : 0;
+  final videoUri = !isLive && useVodBackup && resolved.video.urls.length > 1
+      ? resolved.video.urls[1]
+      : resolved.video.urls[liveLineIndex];
   final video = MediaTrack(
-    uri: !isLive && useVodBackup && resolved.video.urls.length > 1
-        ? resolved.video.urls[1]
-        : resolved.video.urls[liveLineIndex],
+    uri: videoUri,
+    alternates: List.unmodifiable([
+      for (final uri in resolved.video.urls)
+        if (uri != videoUri) uri,
+    ]),
     requestPolicy: policy,
     codec: resolved.video.codec,
     embeddedAudioCodec: resolved.video.embeddedAudioCodec,

@@ -1,9 +1,6 @@
 import 'dart:async';
 
 import 'package:bili_player/bili_player.dart';
-import 'package:bili_player/src/playback_backend.dart';
-import 'package:bili_player/src/shared_player_engine.dart';
-import 'package:bili_player/src/validated_source.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -1271,6 +1268,22 @@ void main() {
       expect(backend.playing, false);
     },
   );
+
+  test('premature completion with a drained cache is a read stall', () async {
+    final backend = _Backend()..buffered = const Duration(seconds: 10);
+    final engine = SharedPlayerEngine(createBackend: () => backend);
+    addTearDown(engine.dispose);
+    await engine.open(pair, const OpenOptions(play: true));
+    final failure = engine.failures.first;
+    backend.signals.add(
+      const BackendEvent(
+        BackendEventKind.ended,
+        position: Duration(seconds: 10),
+      ),
+    );
+    expect((await failure).kind, PlayerFailureKind.networkRead);
+    expect(engine.currentSnapshot.phase, PlaybackPhase.failed);
+  });
 
   test(
     'DASH EOF preserves the last video position and buffer endpoint',

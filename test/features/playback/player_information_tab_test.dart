@@ -211,11 +211,13 @@ void main() {
       expect(first, contains('缓存与同步\n缓冲至：00:00:30'));
       expect(first, contains('音画差（A−V）：-25.00 ms'));
       expect(first, contains('解码丢帧（累计）：—'));
+      expect(first, contains('视频 CDN：example.com'));
+      expect(first, contains('音频 CDN：example.com'));
       expect(
         first.split('\n').where((line) => line.contains('：')),
-        hasLength(46),
+        hasLength(56),
       );
-      expect(first, endsWith('丢帧计数随媒体源重建而重置。'));
+      expect(first, endsWith('丢帧计数随媒体源重建而重置，恢复计数按本次打开累计。'));
       expect(find.text('播放信息已复制'), findsOneWidget);
 
       engine.advance(const Duration(seconds: 42));
