@@ -61,6 +61,7 @@ final class PlaybackDiagnosticLog {
       'outcome': outcome.name,
     });
   }
+
   Future<void> flush() => _writer.flush();
   Future<void> close() => _writer.close();
 }
