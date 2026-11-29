@@ -9,6 +9,7 @@ import 'package:fvp/mdk.dart' as mdk;
 
 import 'fvp_buffer.dart';
 import 'fvp_playback_information.dart';
+import 'fvp_recovery.dart';
 import 'fvp_seek.dart';
 import 'fvp_surface_preroll.dart';
 import 'fvp_video_decoders.dart';
@@ -82,6 +83,13 @@ abstract interface class FvpPauseConfirmationPort {
   Future<bool> pauseAndConfirm();
 }
 
+/// Optional mirror rotation for read failures. Kept outside [FvpPlayerPort] so
+/// the core command surface stays small and existing ports keep compiling.
+abstract interface class FvpSourceFailoverPort {
+  /// Ordered alternates for the current source, excluding its primary address.
+  void setFailoverSources(List<Uri> sources);
+}
+
 Future<void>? _initialization;
 
 /// In-process MDK player. One Dart isolate owns the Flutter texture and the
@@ -109,7 +117,8 @@ final class _MdkPlayerPort
         FvpInformationPort,
         FvpAudioActivityPort,
         FvpAudioClockPort,
-        FvpPauseConfirmationPort {
+        FvpPauseConfirmationPort,
+        FvpSourceFailoverPort {
   _MdkPlayerPort({this.audioOnly = false});
 
   final bool audioOnly;
@@ -139,6 +148,26 @@ final class _MdkPlayerPort
   bool _playbackStarted = false;
   bool _appActive = true;
   bool _observingLifecycle = false;
+
+  /// Bounded in-place repair. The player keeps one texture and one timeline;
+  /// every recovery is limited by the policy or by the source list, so a dead
+  /// host reaches the page-level failure path instead of looping forever.
+  static const _firstFrameTimeout = Duration(seconds: 15);
+  static const _watchdogInterval = Duration(seconds: 1);
+  final _stallRecovery = FvpStallRecoveryPolicy();
+  Timer? _watchdog;
+  FvpSourceFailover? _failover;
+  List<Uri> _failoverSources = const [];
+  VideoDecodingMode _videoDecoding = VideoDecodingMode.automatic;
+  bool _videoSoftwareFallback = false;
+  bool _readerRecoveryGivenUp = false;
+  int _readerRecoveries = 0;
+  int _stallRecoveries = 0;
+  int _liveReloads = 0;
+  int _sourceFailovers = 0;
+  int _firstFrameTimeouts = 0;
+  int _softwareFallbacks = 0;
+  int _maxAudioDriftMilliseconds = 0;
 
   /// DASH audio is a separate player and the video master clock. A starved
   /// video demuxer must freeze it, or sound runs ahead of a picture that
@@ -260,6 +289,94 @@ final class _MdkPlayerPort
     }
   }
 
+  @override
+  void setFailoverSources(List<Uri> sources) {
+    _failoverSources = List<Uri>.unmodifiable(sources);
+  }
+
+  /// Mirrors are ordered after the primary used by this open. They resolve to
+  /// the same bytes, so headers and track selection remain unchanged.
+  void _armFailover(Uri primary) {
+    _failover = FvpSourceFailover(<Uri>[
+      for (final candidate in _failoverSources)
+        if (candidate != primary) candidate,
+    ]);
+  }
+
+  bool _switchToAlternateSource() {
+    final next = _failover?.next();
+    if (next == null) return false;
+    _mediaUri = _uri(next);
+    // The previous host exhausted its reader budget; the mirror starts fresh
+    // so a genuinely different line still gets its own bounded recoveries.
+    _vodRescues.clear();
+    _sourceFailovers++;
+    return true;
+  }
+
+  void _startWatchdog() {
+    _watchdog ??= Timer.periodic(_watchdogInterval, (_) => _watchdogTick());
+  }
+
+  /// Fills the silent-freeze gap: a demuxer or decoder that stops advancing
+  /// without reporting `buffering`, `invalid` or `stopped`. Buffering, seeking
+  /// and paused snapshots suspend the policy, so only a genuinely frozen
+  /// playing pipeline recovers, and at most once per cooldown.
+  void _watchdogTick() {
+    if (_closed ||
+        _closing ||
+        audioOnly ||
+        !_openCompleted ||
+        _interrupted.isCompleted ||
+        !_appActive ||
+        !_playRequested ||
+        _ended ||
+        _videoBuffering ||
+        _audioBuffering ||
+        _repreparing ||
+        _vodRescuing ||
+        _liveReloading ||
+        _seekCancelled != null) {
+      _stallRecovery.suspend();
+      return;
+    }
+    final now = _rescueClock.elapsed;
+    final position = Duration(milliseconds: _native?.position ?? 0);
+    final companion = _audioCompanion;
+    if (companion != null) {
+      // Observation only: correcting an audible drift needs its own tuned
+      // policy, so the largest observed gap is reported instead.
+      final drift = (companion.positionMilliseconds - position.inMilliseconds)
+          .abs();
+      if (drift > _maxAudioDriftMilliseconds) {
+        _maxAudioDriftMilliseconds = drift;
+      }
+    }
+    if (!_stallRecovery.sample(position: position, now: now)) return;
+    if (_live) {
+      _stallRecoveries++;
+      unawaited(_reloadLive());
+      return;
+    }
+    if (_canRescueVod()) {
+      _stallRecoveries++;
+      unawaited(_rescueVod());
+      return;
+    }
+    if (_lastKnownPosition > 0 && _switchToAlternateSource()) {
+      _stallRecoveries++;
+      unawaited(_rescueVod());
+      return;
+    }
+    // Every bounded in-place attempt is spent and the picture is still frozen
+    // without any native error. Surface the failure instead of showing a dead
+    // frame forever; a repeat emission is harmless once the session fails.
+    if (_lastKnownPosition > 0 && !_readerRecoveryGivenUp) {
+      _readerRecoveryGivenUp = true;
+      _statuses.add(FvpNativeStatus.invalid);
+    }
+  }
+
   /// Reloads a live reader on the current player after it stopped. The texture
   /// and its render callback stay registered, so the picture resumes without a
   /// new backend, a black surface or a page-level reconnect.
@@ -268,6 +385,7 @@ final class _MdkPlayerPort
       return;
     }
     _liveReloading = true;
+    _liveReloads++;
     final epoch = ++_liveReloadEpoch;
     _videoBuffering = true;
     _statuses.add(FvpNativeStatus.buffering);
@@ -303,8 +421,14 @@ final class _MdkPlayerPort
     if (_closed || _closing || epoch != _liveReloadEpoch) return;
     _liveReloading = false;
     _videoBuffering = false;
-    // The same URL could not be revived; let the session's bounded live retry
-    // take over instead of leaving the player silently stopped.
+    if (_switchToAlternateSource()) {
+      // The preferred line stopped answering; try one resolver mirror in place
+      // before the session's bounded live retry takes over.
+      unawaited(_reloadLive());
+      return;
+    }
+    // Every candidate failed; let the session's bounded live retry take over
+    // instead of leaving the player silently stopped.
     _statuses.add(FvpNativeStatus.ended);
   }
 
@@ -313,6 +437,7 @@ final class _MdkPlayerPort
   bool _canRescueVod() {
     if (_live ||
         audioOnly ||
+        _readerRecoveryGivenUp ||
         _vodRescuing ||
         _repreparing ||
         _seekCancelled != null ||
@@ -351,20 +476,86 @@ final class _MdkPlayerPort
       ).timeout(const Duration(seconds: 25));
       if (_closed || _closing) return;
       if (result < 0 && result != -2) {
-        // Give the shared engine its existing terminal failure path.
-        _statuses.add(FvpNativeStatus.invalid);
+        _rescueFailed();
         return;
       }
       if (result == -2) return;
+      _readerRecoveries++;
       _statuses.add(FvpNativeStatus.buffered);
       // Only resume when no other intent arrived while the reader reopened.
       if (resume && intent == _playIntentRevision) play();
     } on Object {
-      if (!_closed && !_closing) _statuses.add(FvpNativeStatus.invalid);
+      if (!_closed && !_closing) _rescueFailed();
     } finally {
       _vodRescuing = false;
       _rescuePosition = null;
     }
+  }
+
+  /// Software decoding is a last resort, not a default: it rescues a decoder
+  /// fault on sources the CPU can sustain. A 4K software decode on Apple
+  /// devices cannot hold frame rate, so a clear failure is kinder there.
+  bool get _softwareFallbackAllowed {
+    if (audioOnly) return false;
+    final dimensions = _dimensions;
+    return !(Platform.isIOS && dimensions != null && dimensions.height > 1080);
+  }
+
+  /// A failed in-place reopen first assumes a decoder fault and retries once
+  /// with software decoding. A later failure switches to the next mirror. Only
+  /// an exhausted list reaches the page-level failure path.
+  void _rescueFailed() {
+    if (!_videoSoftwareFallback && _softwareFallbackAllowed) {
+      _videoSoftwareFallback = true;
+      _softwareFallbacks++;
+      _videoDecoding = VideoDecodingMode.software;
+      // A decoder fault is not a reader failure: do not spend that budget.
+      if (_vodRescues.isNotEmpty) _vodRescues.removeLast();
+      _retryRescue();
+      return;
+    }
+    if (_switchToAlternateSource()) {
+      _retryRescue();
+      return;
+    }
+    // Software decoding, the preferred line and every mirror have failed. Stop
+    // reopening: an endless retry would leave the page buffering forever.
+    _readerRecoveryGivenUp = true;
+    _statuses.add(FvpNativeStatus.invalid);
+  }
+
+  /// Runs after the caller's `finally` clears `_vodRescuing`, otherwise the
+  /// retry would be rejected by its own guard.
+  void _retryRescue() {
+    scheduleMicrotask(() {
+      if (_closed || _closing || _interrupted.isCompleted) return;
+      unawaited(_rescueVod());
+    });
+  }
+
+  /// Central failure entry for a reader that died without EOF. Keeps the
+  /// existing bounded recovery, then mirror rotation, then the terminal path.
+  void _onReaderLost() {
+    // A completed VOD has nothing left to resume; a late companion error must
+    // not reopen it behind the page's ended state.
+    if (_ended) return;
+    // A reader that reports while a repair is already running belongs to that
+    // repair; rotating a mirror here would spend it without a retry.
+    if (_vodRescuing || _repreparing || _liveReloading) return;
+    if (!_openCompleted || !_playbackStarted || _lastKnownPosition <= 0) {
+      // Nothing confirmed to resume from, so a mirror switch cannot help.
+      _statuses.add(FvpNativeStatus.invalid);
+      return;
+    }
+    if (_canRescueVod()) {
+      unawaited(_rescueVod());
+      return;
+    }
+    if (_switchToAlternateSource()) {
+      unawaited(_rescueVod());
+      return;
+    }
+    _statuses.add(FvpNativeStatus.invalid);
   }
 
   void _companionStatus(FvpNativeStatus status) {
@@ -375,10 +566,10 @@ final class _MdkPlayerPort
       case FvpNativeStatus.buffered:
         _buffering(false, audio: true);
       case FvpNativeStatus.invalid || FvpNativeStatus.audioEnded:
-        if (status == FvpNativeStatus.invalid && _canRescueVod()) {
+        if (status == FvpNativeStatus.invalid) {
           // The companion reader lost its connection, not the source: reopen
           // both tracks at the confirmed position.
-          unawaited(_rescueVod());
+          _onReaderLost();
         } else {
           _statuses.add(status);
         }
@@ -402,6 +593,7 @@ final class _MdkPlayerPort
 
   void _initializePlayer() {
     _observeLifecycle();
+    _startWatchdog();
     _native = mdk.Player();
     _audioActivity = audio_activity.bili_fvp_audio_attach(_player.nativeHandle);
     if (_audioActivity == nullptr) {
@@ -445,10 +637,8 @@ final class _MdkPlayerPort
         if (!_prepared.isCompleted) {
           _prepared.complete(false);
           _statuses.add(FvpNativeStatus.invalid);
-        } else if (_canRescueVod()) {
-          unawaited(_rescueVod());
         } else {
-          _statuses.add(FvpNativeStatus.invalid);
+          _onReaderLost();
         }
       } else if (status.test(
         mdk.MediaStatus.buffering | mdk.MediaStatus.stalled,
@@ -482,13 +672,13 @@ final class _MdkPlayerPort
           unawaited(_reloadLive());
           return;
         }
-        if (!_ended && _canRescueVod()) {
+        if (!_ended) {
           // A VOD demuxer that stops without EOF lost its reader. Reopen at the
           // confirmed position instead of failing the whole playback session.
-          unawaited(_rescueVod());
+          _onReaderLost();
           return;
         }
-        _statuses.add(_ended ? FvpNativeStatus.ended : FvpNativeStatus.invalid);
+        _statuses.add(FvpNativeStatus.ended);
       }
     });
   }
@@ -563,6 +753,17 @@ final class _MdkPlayerPort
       bufferedMilliseconds: bufferedMilliseconds,
       audioPositionMilliseconds: _audioCompanion?.positionMilliseconds,
       audioGainDb: audioGainDb,
+      recovery: PlaybackRecoveryStats(
+        readerRecoveries: _readerRecoveries,
+        stallRecoveries: _stallRecoveries,
+        liveReloads: _liveReloads,
+        sourceFailovers: _sourceFailovers,
+        firstFrameTimeouts: _firstFrameTimeouts,
+        softwareDecoderFallbacks: _softwareFallbacks,
+        maxAvSyncSeconds: _maxAudioDriftMilliseconds > 0
+            ? _maxAudioDriftMilliseconds / 1000
+            : null,
+      ),
     );
   }
 
@@ -609,10 +810,8 @@ final class _MdkPlayerPort
     _connectAudioClock();
     _holdClock(options.startPosition.inMilliseconds);
     _audioReadyPosition = options.startPosition.inMilliseconds;
-    _player.videoDecoders = fvpVideoDecoders(
-      operatingSystem: Platform.operatingSystem,
-      decoding: options.videoDecoding,
-    );
+    _videoDecoding = options.videoDecoding;
+    _applyVideoDecoders();
     _player.setProperty('subtitle', '0');
     _player.setProperty(
       'avio.headers',
@@ -646,6 +845,7 @@ final class _MdkPlayerPort
     // Both real pipelines prepare while paused at the user's selected volume.
     setVolume(options.volume, options.audioGainDb);
     _mediaUri = _uri(uri ?? media.uri);
+    _armFailover(uri ?? media.uri);
     _silent = silent;
     _player.media = _mediaUri;
     _player.activeSubtitleTracks = const [];
@@ -702,6 +902,15 @@ final class _MdkPlayerPort
     );
   }
 
+  /// Decoder preference for the current open. Re-applied before every reopen
+  /// so a software fallback survives an in-place repair.
+  void _applyVideoDecoders() {
+    _player.videoDecoders = fvpVideoDecoders(
+      operatingSystem: Platform.operatingSystem,
+      decoding: _videoDecoding,
+    );
+  }
+
   // Keep a borrowed descriptor alive until confirmed native disposal.
   String _uri(Uri uri) => switch (uri.scheme) {
     'file' => uri.toFilePath(),
@@ -740,14 +949,39 @@ final class _MdkPlayerPort
       _videoRendered = true;
       return true;
     }
-    final result = await _active(
+    var result = await _active(
       _player.seek(
         position: _startPosition.inMilliseconds,
         flags: _preciseSeek,
       ),
     );
     if (result < 0) return false;
-    return _active(_firstFrame.ready(directSurface: false));
+    if (await _awaitFirstFrame()) return true;
+    if (_closed || _closing || _interrupted.isCompleted) return false;
+    // Retry only when the decoder itself opened: that is the stalled-output
+    // case this recovery targets. A decoder that never opened is a broken
+    // source, and a second seek would only delay the failure.
+    if (!_videoDecoded) return false;
+    // The demuxer opened but delivered no image. Retry once on the same player
+    // before the open is reported as failed; the engine still owns the total
+    // open deadline, so this cannot hang the page.
+    _firstFrameTimeouts++;
+    _firstFrame.reset();
+    result = await _active(
+      _player.seek(
+        position: _startPosition.inMilliseconds,
+        flags: _preciseSeek,
+      ),
+    );
+    if (result < 0) return false;
+    return _awaitFirstFrame();
+  }
+
+  /// Bounds the one-shot first-frame confirmation. A timeout is a failed
+  /// attempt, not an infinite wait behind the black preparation overlay.
+  Future<bool> _awaitFirstFrame() {
+    return _active(_firstFrame.ready(directSurface: false))
+        .timeout(_firstFrameTimeout, onTimeout: () => false);
   }
 
   void _connectAudioClock() {
@@ -879,6 +1113,7 @@ final class _MdkPlayerPort
   void interrupt() {
     _playRequested = false;
     _videoStallHeldAudio = false;
+    _stallRecovery.suspend();
     ++_liveReloadEpoch;
     _liveReloading = false;
     _holdClock(_audioCompanion?.positionMilliseconds ?? positionMilliseconds);
@@ -933,6 +1168,9 @@ final class _MdkPlayerPort
       reuseRetirement = false;
       if (isCancelled()) return -2;
       audio_activity.bili_fvp_audio_clock_seek(_audioClock);
+      // Keep a software fallback across an in-place reopen; decoders must be
+      // installed before the source is loaded, matching the initial open.
+      _applyVideoDecoders();
       _player.media = _mediaUri;
       _player.activeSubtitleTracks = const [];
       if (_silent || _audioCompanion != null) {
@@ -1109,6 +1347,8 @@ final class _MdkPlayerPort
     if (_closed) return;
     _closing = true;
     interrupt();
+    _watchdog?.cancel();
+    _watchdog = null;
     if (_observingLifecycle) {
       WidgetsBinding.instance.removeObserver(this);
       _observingLifecycle = false;

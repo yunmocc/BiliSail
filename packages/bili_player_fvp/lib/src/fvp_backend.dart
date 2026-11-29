@@ -57,6 +57,11 @@ final class FvpBackend implements PlaybackBackend {
           });
       final player = await operation.wait(creating);
       _creating = null;
+      if (player case final FvpSourceFailoverPort failover) {
+        // Mirrors belong to the media track. Pass them through unchanged; the
+        // player only consumes them after its own recovery budget is spent.
+        failover.setFailoverSources(plan.media.alternates);
+      }
       _subscription = player.statuses.listen(_onStatus);
       onStage?.call(NativeReadinessStage.tracks);
       operation.check();

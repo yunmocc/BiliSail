@@ -28,8 +28,16 @@ Future<bool> confirmFvpDirectSurface({
 
 /// A renderer callback from before Surface binding cannot confirm direct output.
 final class FvpFirstVideoFrame {
-  final _rendered = Completer<bool>();
-  final _consumed = Completer<bool>();
+  Completer<bool> _rendered = Completer<bool>();
+  Completer<bool> _consumed = Completer<bool>();
+
+  /// Arm a fresh confirmation after a timed-out attempt. A late frame from the
+  /// previous attempt still completes the new one, because any rendered frame
+  /// proves the pipeline produces images.
+  void reset() {
+    _rendered = Completer<bool>();
+    _consumed = Completer<bool>();
+  }
 
   Future<bool> ready({required bool directSurface}) =>
       directSurface ? _consumed.future : _rendered.future;
