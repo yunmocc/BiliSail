@@ -3,6 +3,7 @@ import 'dart:ffi';
 import 'dart:io';
 
 import 'package:bili_player/bili_player.dart';
+import 'package:flutter/widgets.dart';
 import 'package:fvp/fvp.dart' as fvp;
 import 'package:fvp/mdk.dart' as mdk;
 
@@ -102,6 +103,7 @@ Future<FvpPlayerPort> createFvpNativePlayer() async {
 }
 
 final class _MdkPlayerPort
+    with WidgetsBindingObserver
     implements
         FvpPlayerPort,
         FvpInformationPort,
@@ -135,6 +137,8 @@ final class _MdkPlayerPort
   int _playIntentRevision = 0;
   bool _openCompleted = false;
   bool _playbackStarted = false;
+  bool _appActive = true;
+  bool _observingLifecycle = false;
 
   /// DASH audio is a separate player and the video master clock. A starved
   /// video demuxer must freeze it, or sound runs ahead of a picture that
@@ -207,12 +211,14 @@ final class _MdkPlayerPort
   /// Freeze the companion audio while video frames are missing. The audio
   /// position is the video master clock, so holding at the current position
   /// resumes the picture from the same instant instead of skipping ahead.
+  /// A hidden screen has no picture to keep in step, so audio keeps its stream.
   void _syncAudioToVideoStall(bool buffering) {
     if (_closed ||
         _closing ||
         _live ||
         _repreparing ||
-        _seekCancelled != null) {
+        _seekCancelled != null ||
+        !_appActive) {
       return;
     }
     final companion = _audioCompanion;
@@ -226,6 +232,30 @@ final class _MdkPlayerPort
       _videoStallHeldAudio = false;
       if (!_playRequested) return;
       companion.play();
+      audio_activity.bili_fvp_audio_clock_play(_audioClock);
+    }
+  }
+
+  void _observeLifecycle() {
+    if (_observingLifecycle) return;
+    final binding = WidgetsBinding.instance;
+    _appActive = switch (binding.lifecycleState) {
+      null || AppLifecycleState.resumed => true,
+      _ => false,
+    };
+    binding.addObserver(this);
+    _observingLifecycle = true;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _appActive = state == AppLifecycleState.resumed;
+    if (_appActive || !_videoStallHeldAudio) return;
+    // The stall hold belongs to a visible picture. Screen off or a suspended
+    // raster must not silence the companion, or background audio stutters.
+    _videoStallHeldAudio = false;
+    if (_playRequested) {
+      _audioCompanion?.play();
       audio_activity.bili_fvp_audio_clock_play(_audioClock);
     }
   }
@@ -371,6 +401,7 @@ final class _MdkPlayerPort
   }
 
   void _initializePlayer() {
+    _observeLifecycle();
     _native = mdk.Player();
     _audioActivity = audio_activity.bili_fvp_audio_attach(_player.nativeHandle);
     if (_audioActivity == nullptr) {
@@ -1078,6 +1109,10 @@ final class _MdkPlayerPort
     if (_closed) return;
     _closing = true;
     interrupt();
+    if (_observingLifecycle) {
+      WidgetsBinding.instance.removeObserver(this);
+      _observingLifecycle = false;
+    }
 
     // Own a late CreateRT reply before deleting the native player.
     try {
