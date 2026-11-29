@@ -17,6 +17,7 @@ PlayerPlaybackInformation sampleFvpPlaybackInformation({
   required int bufferedMilliseconds,
   int? audioPositionMilliseconds,
   required double audioGainDb,
+  PlaybackRecoveryStats? recovery,
 }) {
   final video = media.video?.firstOrNull?.codec;
   final audio = silent
@@ -62,6 +63,7 @@ PlayerPlaybackInformation sampleFvpPlaybackInformation({
   return PlayerPlaybackInformation(
     generation: generation,
     backend: 'fvp / MDK',
+    recovery: recovery,
     diagnostics: PlayerDiagnostics(
       generation: generation,
       position: Duration(milliseconds: positionMilliseconds.clamp(0, 1 << 53)),

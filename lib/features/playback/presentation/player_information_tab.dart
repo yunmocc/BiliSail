@@ -111,11 +111,12 @@ class _PlayerInformationTabState extends State<PlayerInformationTab>
         final snapshot = info.snapshot;
         final native = info.native;
         final diagnostics = native?.diagnostics;
+        final recovery = native?.recovery;
         final dimensions = snapshot.videoDimensions;
         final bufferAhead = snapshot.buffered - snapshot.position;
         final summary = info.hasSource ? '约每秒刷新 · 未提供的参数显示为 —' : '当前没有已加载的媒体';
         const notes =
-            '帧率为播放器估算值；缓存速度不是总网速。音画差为音频时钟减视频时钟，正值表示音频领先。丢帧计数随媒体源重建而重置。';
+            '帧率为播放器估算值；缓存速度不是总网速。音画差为音频时钟减视频时钟，正值表示音频领先。丢帧计数随媒体源重建而重置，恢复计数按本次打开累计。';
         final sections = <(String, List<(String, String)>)>[
           (
             '播放状态',
@@ -134,6 +135,13 @@ class _PlayerInformationTabState extends State<PlayerInformationTab>
                 '缓冲 / 跳转',
                 '${_yes(snapshot.isBuffering)} / ${_yes(snapshot.isSeeking)}',
               ),
+              ('读流原地恢复', '${recovery?.readerRecoveries ?? 0} 次'),
+              ('卡顿自动恢复', '${recovery?.stallRecoveries ?? 0} 次'),
+              ('直播原地重连', '${recovery?.liveReloads ?? 0} 次'),
+              ('线路切换', '${recovery?.sourceFailovers ?? 0} 次'),
+              ('首帧超时', '${recovery?.firstFrameTimeouts ?? 0} 次'),
+              ('软解回退', '${recovery?.softwareDecoderFallbacks ?? 0} 次'),
+              ('音画最大偏差', _number(recovery?.maxAvSyncSeconds, ' s')),
             ],
           ),
           (

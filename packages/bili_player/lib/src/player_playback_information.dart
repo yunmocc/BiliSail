@@ -5,6 +5,51 @@ abstract interface class PlayerInformationSource {
   Future<PlayerPlaybackInformation?> inspectPlaybackInformation();
 }
 
+/// Bounded in-place repairs performed for the current source. Zero means the
+/// path stayed untouched; these are evidence for slow or unstable networks, not
+/// a product playback state.
+final class PlaybackRecoveryStats {
+  const PlaybackRecoveryStats({
+    this.readerRecoveries = 0,
+    this.stallRecoveries = 0,
+    this.liveReloads = 0,
+    this.sourceFailovers = 0,
+    this.firstFrameTimeouts = 0,
+    this.softwareDecoderFallbacks = 0,
+    this.maxAvSyncSeconds,
+  });
+
+  /// Reader failures reopened in place at the confirmed position.
+  final int readerRecoveries;
+
+  /// Frozen pictures detected by the position watchdog and reopened.
+  final int stallRecoveries;
+
+  /// Live readers reopened by the player instead of the page.
+  final int liveReloads;
+
+  /// Mirror lines adopted after the preferred line and its recoveries failed.
+  final int sourceFailovers;
+
+  /// Opens whose first-frame confirmation timed out.
+  final int firstFrameTimeouts;
+
+  /// Sessions that switched to software decoding after a hardware fault.
+  final int softwareDecoderFallbacks;
+
+  /// Largest absolute audio/video clock gap observed while playing.
+  final double? maxAvSyncSeconds;
+
+  bool get isIdle =>
+      readerRecoveries == 0 &&
+      stallRecoveries == 0 &&
+      liveReloads == 0 &&
+      sourceFailovers == 0 &&
+      firstFrameTimeouts == 0 &&
+      softwareDecoderFallbacks == 0 &&
+      maxAvSyncSeconds == null;
+}
+
 /// Safe native measurements for one source generation. Missing values mean
 /// unavailable, never zero. Contains no paths, URLs, headers or track IDs.
 final class PlayerPlaybackInformation {
@@ -12,6 +57,7 @@ final class PlayerPlaybackInformation {
     required this.generation,
     required this.backend,
     this.diagnostics,
+    this.recovery,
     this.hardwareDecoder,
     this.videoCodec,
     this.audioCodec,
@@ -48,6 +94,9 @@ final class PlayerPlaybackInformation {
   final int generation;
   final String backend;
   final PlayerDiagnostics? diagnostics;
+
+  /// In-place repairs performed for this source, if the backend reports them.
+  final PlaybackRecoveryStats? recovery;
   final String? hardwareDecoder, videoCodec, audioCodec;
   final bool atmosSource;
   final String? audioOutputFormat;
@@ -100,6 +149,7 @@ final class PlayerPlaybackInformation {
           ),
           null => null,
         },
+        recovery: recovery,
         hardwareDecoder: hardwareDecoder,
         videoCodec: videoCodec,
         audioCodec: audioCodec,
