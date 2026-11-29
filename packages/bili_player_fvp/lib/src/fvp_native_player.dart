@@ -154,8 +154,14 @@ final class _MdkPlayerPort
   /// host reaches the page-level failure path instead of looping forever.
   static const _firstFrameTimeout = Duration(seconds: 15);
   static const _watchdogInterval = Duration(seconds: 1);
+  // Longer than rw_timeout (30s) plus the VOD reconnect delay window (10s), so
+  // the demuxer always gets its own bounded chance before a wedged buffer is
+  // treated as a pipeline failure.
+  static const _bufferingWedgeTimeout = Duration(seconds: 45);
   final _stallRecovery = FvpStallRecoveryPolicy();
   Timer? _watchdog;
+  Duration? _bufferingSince;
+  int? _bufferingPosition;
   FvpSourceFailover? _failover;
   List<Uri> _failoverSources = const [];
   VideoDecodingMode _videoDecoding = VideoDecodingMode.automatic;
@@ -318,10 +324,11 @@ final class _MdkPlayerPort
     _watchdog ??= Timer.periodic(_watchdogInterval, (_) => _watchdogTick());
   }
 
-  /// Fills the silent-freeze gap: a demuxer or decoder that stops advancing
-  /// without reporting `buffering`, `invalid` or `stopped`. Buffering, seeking
-  /// and paused snapshots suspend the policy, so only a genuinely frozen
-  /// playing pipeline recovers, and at most once per cooldown.
+  /// Fills two gaps the native events leave open: a demuxer or decoder that
+  /// stops advancing without reporting `buffering`, `invalid` or `stopped`, and
+  /// a buffering state that outlives the demuxer's own read timeout. Seeking,
+  /// pausing and repair snapshots suspend the policy, so only a genuinely
+  /// frozen playing pipeline recovers, and at most once per cooldown.
   void _watchdogTick() {
     if (_closed ||
         _closing ||
@@ -331,12 +338,12 @@ final class _MdkPlayerPort
         !_appActive ||
         !_playRequested ||
         _ended ||
-        _videoBuffering ||
-        _audioBuffering ||
         _repreparing ||
         _vodRescuing ||
         _liveReloading ||
         _seekCancelled != null) {
+      _bufferingSince = null;
+      _bufferingPosition = null;
       _stallRecovery.suspend();
       return;
     }
@@ -352,7 +359,39 @@ final class _MdkPlayerPort
         _maxAudioDriftMilliseconds = drift;
       }
     }
+    if (_videoBuffering || _audioBuffering) {
+      // Live keeps its own longer reconnect window and its own reader events.
+      if (_live) {
+        _bufferingSince = null;
+        _bufferingPosition = null;
+        _stallRecovery.suspend();
+        return;
+      }
+      // A slow network legitimately reports buffering, so this only fires when
+      // the whole read-timeout plus reconnect window passed without a single
+      // position tick. That is a wedged pipeline, not a slow download.
+      if (_bufferingPosition != position.inMilliseconds) {
+        _bufferingPosition = position.inMilliseconds;
+        _bufferingSince = now;
+      }
+      final since = _bufferingSince ??= now;
+      _stallRecovery.suspend();
+      if (now - since < _bufferingWedgeTimeout) return;
+      _bufferingSince = null;
+      _bufferingPosition = null;
+      _recoverFromStall();
+      return;
+    }
+    _bufferingSince = null;
+    _bufferingPosition = null;
     if (!_stallRecovery.sample(position: position, now: now)) return;
+    _recoverFromStall();
+  }
+
+  /// One bounded repair for a frozen or wedged VOD pipeline. Mirrors rotate
+  /// only after the reader budget is spent, and an exhausted source fails
+  /// instead of leaving a dead frame forever.
+  void _recoverFromStall() {
     if (_live) {
       _stallRecoveries++;
       unawaited(_reloadLive());
