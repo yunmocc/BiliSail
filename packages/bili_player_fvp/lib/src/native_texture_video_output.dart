@@ -6,10 +6,12 @@ import 'package:flutter/widgets.dart';
 import 'package:bili_player/bili_player.dart';
 
 final class NativeTextureVideoOutput
+    with WidgetsBindingObserver
     implements FlutterVideoOutput, VideoFrameReadiness {
   final _texture = ValueNotifier<({int id, VideoDimensions dimensions})?>(null);
   final _ready = ValueNotifier(false);
   bool _disposed = false;
+  bool _observing = false;
   int _revision = 0;
   Object? _owner;
   Completer<void>? _presentation;
@@ -53,13 +55,41 @@ final class NativeTextureVideoOutput
   // Texture output keeps native frame dimensions. Attachment only controls
   // presentation; Flutter must never create a second native player on fullscreen.
   @override
-  void attach(Object owner) => _owner = owner;
+  void attach(Object owner) {
+    _owner = owner;
+    if (!_observing) {
+      WidgetsBinding.instance.addObserver(this);
+      _observing = true;
+    }
+  }
+
   @override
   void detach(Object owner) {
     if (identical(owner, _owner)) {
       _owner = null;
       _completePresentation();
+      _stopObserving();
     }
+  }
+
+  void _stopObserving() {
+    if (!_observing) return;
+    WidgetsBinding.instance.removeObserver(this);
+    _observing = false;
+  }
+
+  /// Flutter stops painting while iOS apps are inactive, so the reveal frame
+  /// scheduled during an open can be missed. Re-run it on resume, otherwise the
+  /// black preparation filter stays over an otherwise live texture.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed ||
+        _disposed ||
+        _ready.value ||
+        _texture.value == null) {
+      return;
+    }
+    unawaited(confirmFrame());
   }
 
   void _completePresentation() {
@@ -125,6 +155,7 @@ final class NativeTextureVideoOutput
 
   void dispose() {
     if (_disposed) return;
+    _stopObserving();
     clear();
     _disposed = true;
     _texture.dispose();

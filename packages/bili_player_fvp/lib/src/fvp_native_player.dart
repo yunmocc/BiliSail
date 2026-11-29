@@ -119,6 +119,23 @@ final class _MdkPlayerPort
   int _durationMilliseconds = 0;
   bool _videoBuffering = false, _audioBuffering = false;
 
+  /// Live recovery reuses the same player and texture. Rebuilding them would
+  /// release the registered Flutter texture and surface as a black frame.
+  bool _liveReloading = false;
+  int _liveReloadEpoch = 0;
+
+  /// A VOD reader that fails after the open is reopened in place at the last
+  /// confirmed position. The texture and the shared timeline survive, so a
+  /// long video does not drop into the page-level failure state.
+  bool _vodRescuing = false;
+  int? _rescuePosition;
+  int _lastKnownPosition = 0;
+  final _rescueClock = Stopwatch()..start();
+  final _vodRescues = <Duration>[];
+  int _playIntentRevision = 0;
+  bool _openCompleted = false;
+  bool _playbackStarted = false;
+
   /// DASH audio is a separate player and the video master clock. A starved
   /// video demuxer must freeze it, or sound runs ahead of a picture that
   /// cannot render.
@@ -213,6 +230,113 @@ final class _MdkPlayerPort
     }
   }
 
+  /// Reloads a live reader on the current player after it stopped. The texture
+  /// and its render callback stay registered, so the picture resumes without a
+  /// new backend, a black surface or a page-level reconnect.
+  Future<void> _reloadLive() async {
+    if (_liveReloading || _closed || _closing || _interrupted.isCompleted) {
+      return;
+    }
+    _liveReloading = true;
+    final epoch = ++_liveReloadEpoch;
+    _videoBuffering = true;
+    _statuses.add(FvpNativeStatus.buffering);
+    var attempt = 0;
+    while (!_closed &&
+        !_closing &&
+        !_interrupted.isCompleted &&
+        epoch == _liveReloadEpoch) {
+      attempt++;
+      try {
+        _ended = false;
+        _player.media = _mediaUri;
+        final position = await _active(_player.prepare())
+            .timeout(const Duration(seconds: 15));
+        if (position < 0) throw StateError('MDK live reload failed');
+        if (_closed || _closing || epoch != _liveReloadEpoch) return;
+        // The demuxer confirmed a new live edge; keep the user's play intent.
+        final state = _playRequested
+            ? mdk.PlaybackState.playing
+            : mdk.PlaybackState.paused;
+        _player.state = state;
+        _observedState = state;
+        _videoBuffering = false;
+        _audioBuffering = false;
+        _liveReloading = false;
+        _statuses.add(FvpNativeStatus.buffered);
+        return;
+      } on Object {
+        if (attempt >= 4) break;
+        await Future<void>.delayed(Duration(milliseconds: 400 * attempt));
+      }
+    }
+    if (_closed || _closing || epoch != _liveReloadEpoch) return;
+    _liveReloading = false;
+    _videoBuffering = false;
+    // The same URL could not be revived; let the session's bounded live retry
+    // take over instead of leaving the player silently stopped.
+    _statuses.add(FvpNativeStatus.ended);
+  }
+
+  /// Only a playing or paused VOD pipeline has a confirmed position worth
+  /// resuming. The open and the engine's own seeks keep their existing paths.
+  bool _canRescueVod() {
+    if (_live ||
+        audioOnly ||
+        _vodRescuing ||
+        _repreparing ||
+        _seekCancelled != null ||
+        _closed ||
+        _closing ||
+        _interrupted.isCompleted ||
+        !_openCompleted ||
+        !_playbackStarted) {
+      return false;
+    }
+    final position = _lastKnownPosition;
+    if (position <= 0) return false;
+    final now = _rescueClock.elapsed;
+    _vodRescues.removeWhere(
+      (attempt) => now - attempt >= const Duration(minutes: 5),
+    );
+    return _vodRescues.length < 3;
+  }
+
+  /// Reopens the same pair at the confirmed position on the current player.
+  /// The demuxers are retired first so MDK accepts the identical source again.
+  Future<void> _rescueVod() async {
+    if (!_canRescueVod()) return;
+    final resume = _playRequested;
+    final intent = _playIntentRevision;
+    final target = _lastKnownPosition;
+    _vodRescuing = true;
+    _rescuePosition = target;
+    _vodRescues.add(_rescueClock.elapsed);
+    _videoBuffering = true;
+    _statuses.add(FvpNativeStatus.buffering);
+    try {
+      final result = await seek(
+        Duration(milliseconds: target),
+        restart: true,
+      ).timeout(const Duration(seconds: 25));
+      if (_closed || _closing) return;
+      if (result < 0 && result != -2) {
+        // Give the shared engine its existing terminal failure path.
+        _statuses.add(FvpNativeStatus.invalid);
+        return;
+      }
+      if (result == -2) return;
+      _statuses.add(FvpNativeStatus.buffered);
+      // Only resume when no other intent arrived while the reader reopened.
+      if (resume && intent == _playIntentRevision) play();
+    } on Object {
+      if (!_closed && !_closing) _statuses.add(FvpNativeStatus.invalid);
+    } finally {
+      _vodRescuing = false;
+      _rescuePosition = null;
+    }
+  }
+
   void _companionStatus(FvpNativeStatus status) {
     if (_closed || _closing || _repreparing || _seekCancelled != null) return;
     switch (status) {
@@ -221,7 +345,13 @@ final class _MdkPlayerPort
       case FvpNativeStatus.buffered:
         _buffering(false, audio: true);
       case FvpNativeStatus.invalid || FvpNativeStatus.audioEnded:
-        _statuses.add(status);
+        if (status == FvpNativeStatus.invalid && _canRescueVod()) {
+          // The companion reader lost its connection, not the source: reopen
+          // both tracks at the confirmed position.
+          unawaited(_rescueVod());
+        } else {
+          _statuses.add(status);
+        }
       case FvpNativeStatus.ended:
         // MDK may reset audio.position to zero as the output reaches EOS.
         // The still displayed video frame confirms a natural paired ending.
@@ -272,11 +402,23 @@ final class _MdkPlayerPort
       }
     });
     _statusSubscription = _player.onMediaStatus.listen((event) {
-      if (_closed || _repreparing || _seekCancelled != null) return;
+      if (_closed ||
+          _repreparing ||
+          _seekCancelled != null ||
+          _liveReloading ||
+          _vodRescuing) {
+        return;
+      }
       final status = event.newValue;
       if (status.test(mdk.MediaStatus.invalid)) {
-        if (!_prepared.isCompleted) _prepared.complete(false);
-        _statuses.add(FvpNativeStatus.invalid);
+        if (!_prepared.isCompleted) {
+          _prepared.complete(false);
+          _statuses.add(FvpNativeStatus.invalid);
+        } else if (_canRescueVod()) {
+          unawaited(_rescueVod());
+        } else {
+          _statuses.add(FvpNativeStatus.invalid);
+        }
       } else if (status.test(
         mdk.MediaStatus.buffering | mdk.MediaStatus.stalled,
       )) {
@@ -289,7 +431,7 @@ final class _MdkPlayerPort
       }
     });
     _stateSubscription = _player.onStateChanged.listen((event) {
-      if (_closed) return;
+      if (_closed || _liveReloading) return;
       _observedState = event.newValue;
       if (_repreparing) return;
       if (event.newValue == mdk.PlaybackState.paused && !_paused.isCompleted) {
@@ -303,6 +445,18 @@ final class _MdkPlayerPort
         // events. Otherwise the next pause can wait forever on an EOF player.
         if (_seekCancelled != null) return;
         if (_ended) _audioCompanion?.pause();
+        if (_live && !_closing && _openCompleted) {
+          // A live reader stopped although playback is still desired. Reload
+          // in place so the registered texture and the engine timeline survive.
+          unawaited(_reloadLive());
+          return;
+        }
+        if (!_ended && _canRescueVod()) {
+          // A VOD demuxer that stops without EOF lost its reader. Reopen at the
+          // confirmed position instead of failing the whole playback session.
+          unawaited(_rescueVod());
+          return;
+        }
         _statuses.add(_ended ? FvpNativeStatus.ended : FvpNativeStatus.invalid);
       }
     });
@@ -313,6 +467,9 @@ final class _MdkPlayerPort
   @override
   int get positionMilliseconds {
     if (_closed) return 0;
+    // Hold the confirmed position while the reader is reopened, otherwise the
+    // engine would sample 0 mid-rescue and reset the user's progress.
+    if (_rescuePosition case final rescue?) return rescue;
     final position = _native?.position ?? 0;
     // Pure audio has no presentation clock until first play. Use the native
     // prepare/seek confirmation while paused, then retire it on the first tick.
@@ -326,6 +483,10 @@ final class _MdkPlayerPort
       }
     }
     _preparedAudioPosition = null;
+    // Remember the last confirmed tick: a failed reader may report zero.
+    if (position > 0 && !_repreparing && _seekCancelled == null) {
+      _lastKnownPosition = position;
+    }
     return position;
   }
 
@@ -428,9 +589,20 @@ final class _MdkPlayerPort
           .map((entry) => '${entry.key}: ${entry.value}\r\n')
           .join(),
     );
-    // The application owns bounded retries and source refreshes.
-    _player.setProperty('avio.reconnect', '0');
+    // Read drops are reconnects, not source failures: the demuxer reopens the
+    // connection and playback continues at the same byte offset. EOF stays a
+    // real end for VOD, and only live treats EOF as a dead connection.
+    _player.setProperty('avio.reconnect', '1');
     _player.setProperty('avio.rw_timeout', '30000000');
+    _player.setProperty('avio.reconnect_streamed', '1');
+    _player.setProperty('avio.reconnect_on_network_error', '1');
+    _player.setProperty('avio.reconnect_delay_max', '2');
+    // Bound the retry window so a dead host still reaches the failure path.
+    _player.setProperty('avio.reconnect_delay_total_max', isLive ? '30' : '10');
+    if (isLive) {
+      // A live playlist reaching EOF is a disconnect, not the end of media.
+      _player.setProperty('avio.reconnect_at_eof', '1');
+    }
     _player.setBufferRange(
       min: options.maxBufferAhead.inMilliseconds.clamp(1, 1000),
       max: options.maxBufferAhead.inMilliseconds.clamp(
@@ -488,6 +660,7 @@ final class _MdkPlayerPort
       dimensions = VideoDimensions(width, height);
     }
     _dimensions = dimensions;
+    _openCompleted = true;
     return FvpMediaInfo(
       duration: _live || info.duration <= 0
           ? Duration.zero
@@ -618,6 +791,8 @@ final class _MdkPlayerPort
 
   @override
   void play() {
+    ++_playIntentRevision;
+    _playbackStarted = true;
     _playRequested = true;
     _videoStallHeldAudio = false;
     _audioCompanion?.play();
@@ -632,6 +807,7 @@ final class _MdkPlayerPort
       audio_activity.bili_fvp_audio_clock_hold(_audioClock, position);
   @override
   void pause() {
+    ++_playIntentRevision;
     _playRequested = false;
     _videoStallHeldAudio = false;
     if (_dimensions == null && _native != null) {
@@ -656,6 +832,7 @@ final class _MdkPlayerPort
   @override
   Future<bool> pauseAndConfirm() async {
     if (_closed) return true;
+    ++_playIntentRevision;
     _playRequested = false;
     _videoStallHeldAudio = false;
     if (_closing || _ended || _repreparing) return false;
@@ -671,6 +848,8 @@ final class _MdkPlayerPort
   void interrupt() {
     _playRequested = false;
     _videoStallHeldAudio = false;
+    ++_liveReloadEpoch;
+    _liveReloading = false;
     _holdClock(_audioCompanion?.positionMilliseconds ?? positionMilliseconds);
     final cancelled = _seekCancelled;
     if (cancelled != null && !cancelled.isCompleted) cancelled.complete(-2);
@@ -684,7 +863,7 @@ final class _MdkPlayerPort
   }
 
   @override
-  Future<int> seek(Duration target) async {
+  Future<int> seek(Duration target, {bool restart = false}) async {
     _playRequested = false;
     _videoStallHeldAudio = false;
     final forward = target.inMilliseconds - positionMilliseconds;
@@ -752,7 +931,7 @@ final class _MdkPlayerPort
       await _retiringSeek;
       return seekFvpTarget(
         isCancelled: isCancelled,
-        needsPrepare: () => _ended || _repreparing,
+        needsPrepare: () => restart || _ended || _repreparing,
         prepare: restoreTarget,
         pauseAndWait: pauseTarget,
         seek: () {
@@ -772,7 +951,7 @@ final class _MdkPlayerPort
       if (result >= 0 && !isCancelled() && audio != null) {
         final audioResult = await _active(
           Future.any([
-            audio.seek(Duration(milliseconds: result)),
+            audio.seek(Duration(milliseconds: result), restart: restart),
             cancelled.future,
           ]),
         );
@@ -807,6 +986,10 @@ final class _MdkPlayerPort
               _audioCompanion?.positionMilliseconds ??
               _audioReadyPosition,
         );
+        // A confirmed target is authoritative, including a backward seek.
+        if (confirmedPosition case final confirmed?) {
+          _lastKnownPosition = confirmed;
+        }
         _seekCancelled = null;
         _repreparing = false;
         if (!_closed && !_closing) {
